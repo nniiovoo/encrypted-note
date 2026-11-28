@@ -946,7 +946,7 @@ impl AppCore {
 }
 
 /// A replacement changes Hidden Fields only: the title and visible details sent with it must be
-/// what the Note already has, and at least one value must be typed.
+/// what the Note already has, and at least one value must be typed (not just cleared).
 fn check_value_only(
     doc: &Document,
     note: &AgentNote,
@@ -964,7 +964,9 @@ fn check_value_only(
     {
         return Err(err("invalid_input", MSG_AGENT_VALUE_ONLY));
     }
-    if input.hidden.is_empty() {
+    // An empty value clears a field, so a replacement that only clears isn't one: the agent
+    // would be told "saved" for a value nobody typed.
+    if input.hidden.values().all(|value| value.is_empty()) {
         return Err(err("invalid_input", MSG_AGENT_NO_VALUE));
     }
     if let Some(name) = input

@@ -1069,6 +1069,11 @@ fn a_replacement_changes_only_the_value() {
             replace("Fake agent RPC", service.clone(), json!({})),
             "invalid_input",
         ),
+        // Only clearing the value isn't typing a new one.
+        (
+            replace("Fake agent RPC", service.clone(), json!({"key": ""})),
+            "invalid_input",
+        ),
         (
             replace(
                 "Fake agent RPC",
