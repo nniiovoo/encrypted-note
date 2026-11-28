@@ -16,14 +16,19 @@
 //! * **Only the approved tool, started by Claude Code or Codex (ADR-0013).** The connecting
 //!   program must be `enote-agent-keys` with the code hash the owner approved in Settings, and
 //!   the program that started it must be Claude Code or Codex, validated by macOS as their
-//!   makers' Developer ID. Both come from the kernel's record of the running programs
-//!   (`csops_audittoken`, `sysctl`), never from their files or from what they say, and both must
-//!   have hardened runtime and allow no outside code in. Anything else is closed without a reply.
+//!   makers' Developer ID. "Started it" means the very process that started the tool, still
+//!   running the program it ran then: a process that starts the tool and then turns itself into
+//!   Claude Code (exec) is refused. All of this comes from the kernel's record of the running
+//!   processes (`csops_audittoken`, `csops`, `sysctl`, `proc_pidinfo`), never from their files or
+//!   from what they say, and both must have hardened runtime and allow no outside code in.
+//!   Anything else is closed without a reply.
 //! * **Bounded.** One request per connection: one UTF-8 JSON line of at most 16 KiB, read within
 //!   10 s; at most 4 connections at once. Requests the owner completes wait at most 5 minutes.
 //! * **Only while the grant runs.** The listener starts with the grant and stops with it, and
 //!   on lock, sleep, screen lock, user switch and quit (`lib.rs`). It removes its socket only if
 //!   the file there is still the one it made.
+//! * **One app at a time.** While it listens, the route holds a lock on `agent.lock` in the
+//!   folder, so a second copy of the app (a test build, say) can't take the socket over.
 //!
 //! Developers only, debug builds only: `ENOTE_DEV_AGENT_UID` names the uid to accept (so the
 //! route can be tried with a fictional Vault in one account), `ENOTE_DEV_AGENT_SOCKET_DIR`
@@ -48,6 +53,8 @@ use crate::core::{ApiError, AppCore};
 /// (the folder exception and the one Unix-socket rule in `Entitlements.plist`).
 pub const SOCKET_DIR: &str = "/Users/Shared/encrypted-note-keys";
 pub const SOCKET_NAME: &str = "agent.sock";
+/// The file a running route holds a lock on, so only one app listens at a time.
+pub const LOCK_NAME: &str = "agent.lock";
 pub const PROTOCOL_VERSION: u64 = 1;
 /// The Tauri event that tells the screens an agent request is waiting (`agent_pending`).
 pub const AGENT_REQUEST_EVENT: &str = "agent-request";
@@ -94,6 +101,8 @@ pub enum RouteError {
     AccountNotStandard,
     /// No code hash for the agent's tool is approved in Settings (ADR-0013).
     NoToolHash,
+    /// Another copy of the app is letting agents in from the same folder.
+    InUse,
     /// This platform has no route yet.
     Unavailable,
     /// Anything else (a bind or a thread that failed).
@@ -126,6 +135,10 @@ impl RouteError {
             RouteError::NoToolHash => (
                 "not_set_up",
                 "Paste the agent tool's code hash first: scripts/agent-keys-setup.sh prints it on its CDHash line. Then choose Start.",
+            ),
+            RouteError::InUse => (
+                "not_allowed",
+                "Another copy of encrypted-note is already letting agents in. Choose Stop in that copy first, then choose Start here.",
             ),
             RouteError::Unavailable => (
                 "unavailable",
@@ -294,6 +307,38 @@ fn closed_to_outside_code(program: &ProgramIdentity) -> bool {
     program.status & CS_RUNTIME != 0
         && program.status & (CS_GET_TASK_ALLOW | CS_DEBUGGED) == 0
         && !INJECTION_ENTITLEMENTS.iter().any(|name| named(name))
+}
+
+/// Where a running process came from, from the kernel's process table: what a process number
+/// alone can't say, since numbers are reused and a process can exec another program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessLineage {
+    /// Never reused while the Mac runs, and kept across exec.
+    pub unique_id: u64,
+    /// The `unique_id` of the process that started this one.
+    pub parent_unique_id: u64,
+    /// The audit token's pid version: it changes on every exec.
+    pub pid_version: i32,
+    /// The starting process's `pid_version` at the moment it started this one.
+    pub parent_pid_version_at_start: i32,
+}
+
+/// The starter is the very process that started the tool (not another one that got its number
+/// later), and it still runs the program it ran then. A process that starts the tool and then
+/// turns itself into Claude Code with exec has a new pid version, so it is refused.
+pub fn judge_lineage(
+    tool: &ProcessLineage,
+    starter: &ProcessLineage,
+) -> Result<(), ProgramRefusal> {
+    if tool.parent_unique_id == 0 || tool.parent_pid_version_at_start == 0 {
+        return Err(ProgramRefusal::Unknown);
+    }
+    if starter.unique_id != tool.parent_unique_id
+        || starter.pid_version != tool.parent_pid_version_at_start
+    {
+        return Err(ProgramRefusal::NotAnAllowedStarter);
+    }
+    Ok(())
 }
 
 /// The check Start sets up from Settings: the approved tool hash, or [`RouteError::NoToolHash`].
@@ -510,7 +555,7 @@ fn wait_for_owner<H: Host>(
 #[cfg(target_os = "macos")]
 pub use mac::{
     AgentRoute, check_folder, check_program, expected_uid, lookup_account, parent_pid, peer_uid,
-    program_identity,
+    process_lineage, program_identity,
 };
 
 #[cfg(target_os = "macos")]
@@ -649,6 +694,13 @@ mod mac {
     #[derive(Clone, Copy, Default)]
     pub struct AuditToken {
         val: [u32; 8],
+    }
+
+    impl AuditToken {
+        /// `audit_token_to_pidversion`: changes on every exec.
+        fn pid_version(&self) -> i32 {
+            i32::from_ne_bytes(self.val[7].to_ne_bytes())
+        }
     }
 
     // The kernel's code-signing calls (`<sys/codesign.h>`). Declared here because the libc crate
@@ -804,6 +856,45 @@ mod mac {
             .then(|| field(KINFO_E_PPID))
     }
 
+    /// `PROC_PIDUNIQIDENTIFIERINFO` and its `struct proc_uniqidentifierinfo` (xnu
+    /// `proc_info_private.h`; not in the public SDK). Unlike most `proc_pidinfo` flavors it
+    /// answers for another account's process, inside the App Sandbox too (checked 2026-11-27).
+    /// A size the kernel doesn't return is refused rather than guessed.
+    const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct UniqIdentifierInfo {
+        _uuid: [u8; 16],
+        unique_id: u64,
+        parent_unique_id: u64,
+        id_version: i32,
+        orig_ppid_version: i32,
+        _reserved: [u64; 2],
+    }
+
+    /// Where the running process `pid` came from, or `None` if the kernel can't say.
+    pub fn process_lineage(pid: i32) -> Option<ProcessLineage> {
+        let mut info = UniqIdentifierInfo::default();
+        let size = c_int::try_from(std::mem::size_of::<UniqIdentifierInfo>()).ok()?;
+        // SAFETY: `info` is a plain C struct valid for writes of `size` bytes.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDUNIQIDENTIFIERINFO,
+                0,
+                (&mut info as *mut UniqIdentifierInfo).cast(),
+                size,
+            )
+        };
+        (written == size && info.unique_id != 0).then_some(ProcessLineage {
+            unique_id: info.unique_id,
+            parent_unique_id: info.parent_unique_id,
+            pid_version: info.id_version,
+            parent_pid_version_at_start: info.orig_ppid_version,
+        })
+    }
+
     /// The process at the other end of `stream`: its number and audit token, from the kernel.
     fn peer_process(stream: &UnixStream) -> Option<(i32, AuditToken)> {
         let fd = stream.as_raw_fd();
@@ -840,17 +931,24 @@ mod mac {
     ) -> Result<(), ProgramRefusal> {
         let (pid, token) = peer_process(stream).ok_or(ProgramRefusal::Unknown)?;
         let tool = read_identity(pid, Some(&token)).ok_or(ProgramRefusal::Unknown)?;
+        // The tool's lineage, tied to its token: the same process running the same program.
+        let tool_lineage = process_lineage(pid)
+            .filter(|lineage| lineage.pid_version == token.pid_version())
+            .ok_or(ProgramRefusal::Unknown)?;
         let starter_pid = parent_pid(pid).ok_or(ProgramRefusal::Unknown)?;
         if starter_pid <= 1 {
             return Err(ProgramRefusal::NotAnAllowedStarter);
         }
+        // The process at that number started the tool, and hasn't exec'd since.
+        let starter_lineage = process_lineage(starter_pid).ok_or(ProgramRefusal::Unknown)?;
+        judge_lineage(&tool_lineage, &starter_lineage)?;
         let starter = program_identity(starter_pid).ok_or(ProgramRefusal::Unknown)?;
         judge_programs(policy, &tool, &starter)?;
-        // Still the same tool with the same starter: had the starter exited while the route
-        // looked, the tool's parent would now be launchd (1), so its number can't have been
-        // reused by another program in between. The token answers only for the same tool.
+        // Nothing changed while the route looked: the token still answers for the same tool,
+        // and the starter is the same process running the same program, so the identity read
+        // by its number above was the starter's own.
         let same = cs_u32(pid, Some(&token), CS_OPS_STATUS).is_some()
-            && parent_pid(pid) == Some(starter_pid);
+            && process_lineage(starter_pid) == Some(starter_lineage);
         if same {
             Ok(())
         } else {
@@ -876,19 +974,50 @@ mod mac {
         Ok(uid)
     }
 
-    /// The socket this route made: removed on stop only if it is still the same file.
+    /// The socket this route made: removed on stop only if it is still the same file. The
+    /// folder's lock is held for as long as this lives, and let go after the socket is removed.
     struct Socket {
         path: PathBuf,
         dev: u64,
         ino: u64,
+        _lock: std::fs::File,
+    }
+
+    /// Takes the folder's lock (`agent.lock`), held until the file closes. Another app that holds
+    /// it is [`RouteError::InUse`]; the lock of an app that crashed went with it, so the socket it
+    /// left behind is a stale one, safe to replace.
+    fn hold_lock(dir: &Path) -> Result<std::fs::File, RouteError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(LOCK_NAME))
+            .map_err(|_| RouteError::NotSetUp)?;
+        let meta = lock.metadata().map_err(|_| RouteError::NotSetUp)?;
+        if !meta.file_type().is_file() || meta.uid() != own_uid() {
+            return Err(RouteError::NotSetUp);
+        }
+        // SAFETY: the descriptor is open for as long as `lock` is.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EWOULDBLOCK) => RouteError::InUse,
+                _ => RouteError::Failed,
+            });
+        }
+        Ok(lock)
     }
 
     impl Socket {
         fn bind(dir: &Path) -> Result<(UnixListener, Socket), RouteError> {
             check_folder(dir)?;
+            let lock = hold_lock(dir)?;
             let path = dir.join(SOCKET_NAME);
             match std::fs::symlink_metadata(&path) {
-                // A socket this account left behind (a crash): ours to replace.
+                // A socket this account left behind (a crash): ours to replace. With the lock
+                // held, no other copy of the app is listening on it.
                 Ok(meta) if meta.file_type().is_socket() && meta.uid() == own_uid() => {
                     std::fs::remove_file(&path).map_err(|_| RouteError::NotSetUp)?;
                 }
@@ -902,6 +1031,7 @@ mod mac {
                 path,
                 dev: made.dev(),
                 ino: made.ino(),
+                _lock: lock,
             };
             // Anyone who can reach the folder may connect; the folder's one ACL entry decides
             // who can reach it, and the peer uid decides who is answered.

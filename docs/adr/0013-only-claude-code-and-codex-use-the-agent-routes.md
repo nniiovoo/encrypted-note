@@ -1,6 +1,6 @@
 # Only Claude Code and Codex may use the agent routes
 
-Status: Accepted by the owner 2026-11-09 (merged in PR #111). **Spike done 2026-11-09** (see [Spike result](#spike-result-2026-11-09)); the owner then decided the two questions it raised. **Step 3 built 2026-11-09** on the ADR-0012 route, checked with fictional data and stand-in programs only (see [As built](#as-built-2026-11-09)). Steps 4 and 5 are still to do.
+Status: Accepted by the owner 2026-11-09 (merged in PR #111). **Spike done 2026-11-09** (see [Spike result](#spike-result-2026-11-09)); the owner then decided the two questions it raised. **Step 3 built 2026-11-09** on the ADR-0012 route, checked with fictional data and stand-in programs only (see [As built](#as-built-2026-11-09)). **Fixed 2026-11-27:** a review found that a program could start the tool and then turn itself into Claude Code; the check now refuses that (see [A starter that changed program](#fix-2026-11-27-a-starter-that-changed-program)). Steps 4 and 5 are still to do.
 
 Amends [ADR-0012](0012-agents-store-and-manage-keys.md) ("It accepts connections only from the agent account"). Applies equally to the Chat Wallet requests ([ADR-0011](0011-chat-wallets.md)) and to the Agent Companion's agent entry ([ADR-0014](0014-agent-key-operations-through-the-companion.md)).
 
@@ -30,7 +30,7 @@ Amends [ADR-0012](0012-agents-store-and-manage-keys.md) ("It accepts connections
 - **Codex installed with npm.** There the `codex` command is a Node.js script, which can't be signed. It starts Codex's signed native program, which is the program that starts the tool. The build step confirms this on a real run.
 - **How a program is identified.** By the kernel's record of the running program, never by reading program files. The App Sandbox refuses the Security framework's checks for other programs, because those read the program's file (see the spike).
   - **The caller:** identified through its connection's audit token.
-  - **The program that started it:** found by process number through `sysctl`, re-checked afterwards so a reused number can't pass.
+  - **The program that started it:** found by process number through `sysctl`, re-checked afterwards so a reused number can't pass. It must be the very process that started the tool, still running the program it ran then: a process can start the tool and then turn itself into Claude Code with `exec`, keeping its number.
 - **What must match.** All of these, together:
   - **identity and team, exactly:** an identity alone can be faked by anyone (the spike faked one);
   - **validation category "Developer ID":** macOS records this only when the signature chains to Apple's Developer ID, so a matching team can't be faked without that company's certificate;
@@ -46,7 +46,7 @@ Amends [ADR-0012](0012-agents-store-and-manage-keys.md) ("It accepts connections
 - **Claude Code can load libraries Anthropic didn't sign.** A program in the agent account could plant one where Claude Code loads it, and act as Claude Code. That is the same rule again: the agent account holds only Claude Code and Codex.
 - **It doesn't make Claude Code or Codex trustworthy.** A tricked Claude Code or Codex passes the check. Everything [ADR-0011](0011-chat-wallets.md), [ADR-0012](0012-agents-store-and-manage-keys.md) and [ADR-0014](0014-agent-key-operations-through-the-companion.md) say a tricked agent can still do stays true.
 - **Updates can lock agents out.** If Anthropic or OpenAI change their signing identity, or the way the tool is started, the route refuses until a new build updates the list. It fails closed.
-- **The app reads a little about other programs:** the caller's and its parent's identity, team, validation category, code hash and signature status, from the kernel. Nothing else, and none of it leaves the app.
+- **The app reads a little about other programs:** the caller's and its parent's identity, team, validation category, code hash and signature status, and where each came from (a unique process id and the pid versions that change on `exec`), from the kernel. Nothing else, and none of it leaves the app.
 
 ## Build order
 
@@ -101,11 +101,25 @@ A throwaway Swift program, signed ad-hoc with this app's exact `Entitlements.pli
   - the kernel readers against a running `/bin/sleep`;
   - on a real socket, Apple's `nc` as the tool and `bash` as its starter: answered when both are on the list; closed without a reply for the real list, a wrong tool hash, and a program connecting by itself.
 
+### Fix (2026-11-27): a starter that changed program
+
+- **What a review found.** The check read only what the tool's parent was running at that moment, by its process number. A program in the agent account could start the tool, keep its input and output in a second process, and then `exec` the real `claude` or `codex`. It keeps its process number, so the tool's parent became a genuine Claude Code, and the check passed with no Claude Code or Codex involved. That broke the Consequences line "whether directly or by running the tool".
+- **The fix.** `proc_pidinfo` flavor `PROC_PIDUNIQIDENTIFIERINFO` (17) gives, for any process:
+  - a unique id that is never reused, and its parent's;
+  - its pid version, which changes on every `exec` (the same number as the audit token's);
+  - the parent's pid version at the moment the parent started it.
+
+  `judge_lineage` requires the starter to have the unique id the tool records for its parent, **and** the pid version it had when it started the tool. A starter that has exec'd since has a new one and is refused. The tool's own record is tied to its audit token by its pid version. After `judge_programs`, the starter's record is read again and must be unchanged, so the identity read by its number was its own.
+- **Checked on this Mac (2026-11-27, macOS 26).** Unlike the flavors the spike tried, this one answers for processes of other accounts (root's, `_corespeechd`'s), unsandboxed and inside the App Sandbox (a stand-in signed ad-hoc with hardened runtime and the spike's entitlements, whose real Documents folder was refused). Its pid version matched the audit token's. A parent that exec'd after starting a child showed a new pid version; one that didn't, the same.
+- **Tests:** the decision's branches (exec'd, number reused, kernel says nothing); the kernel reader against a `/bin/sleep` this test started and a bash that starts a program and then execs another bash; on a real socket, the stand-in tool answered when its bash starter waits, and closed without a reply when that bash execs another bash first.
+- **Still to confirm:** in a Developer ID-signed, notarized build (step 5). The struct isn't in the public SDK: if a future macOS changes its size, the read fails and the route refuses every program (it fails closed).
+
 ## Considered Options
 
 - **The agent account alone (as built):** the owner asked for more.
 - **Asking the caller who it is,** such as a name or token the agent sends: rejected. Any program can claim to be Claude Code.
 - **Checking only the tool, not who started it:** rejected. Any program in the agent account can run the tool.
 - **Checking the whole chain of parent processes:** not needed. The tool's direct parent must be on the list, so a shell or other program in between is refused.
+- **Letting the tool check its own parent** (2026-11-27): rejected. The tool's check and the app's would happen at different moments, and a parent could exec in between. The kernel answers the app directly, so the app makes the whole check at once.
 - **The Security framework's signature checks:** ruled out by the spike. The sandbox refuses them for other programs.
 - **Refusing every program that disables library validation:** rejected by the owner, because it would refuse Claude Code.

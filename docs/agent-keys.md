@@ -64,7 +64,7 @@ Your account (the owner)                Agent account (Standard, not admin)
 - **Both ends check each other.** The app asks macOS who is connecting, and answers only the account you named in Settings: a program in your own account, or in any other account, gets no reply at all. The tool checks the same way that the app is running as your account before it sends anything.
 - **Only Claude Code and Codex** ([ADR-0013](adr/0013-only-claude-code-and-codex-use-the-agent-routes.md)). In that account, the app also asks the kernel which program is connecting, and which program started it. It answers only if both of these hold:
   - the connecting program is `enote-agent-keys` with the code hash you approved in Settings;
-  - it was started by Claude Code (signed by Anthropic, team `Q6L2SF6YDW`) or Codex (signed by OpenAI, team `2DC432GLL2`), both validated by macOS as Developer ID.
+  - it was started by Claude Code (signed by Anthropic, team `Q6L2SF6YDW`) or Codex (signed by OpenAI, team `2DC432GLL2`), both validated by macOS as Developer ID. "Started by" means the very process that started the tool, still running the program it ran then: a program that starts the tool and then turns itself into Claude Code gets no reply.
 
   Both programs must have hardened runtime and allow no outside code in. Anything else gets no reply: another program, a shell, or the tool started by anything else. This is a speed bump, not a wall: any program in the agent account could start Claude Code or Codex itself, so keep only those two there.
 - **Nothing on the route can hold a value.** Each request is one line with fixed fields (Kind, name, details, id). A detail named after a value, such as `password`, `key`, `secret`, `words` or `passphrase`, is refused by the tool before anything is sent, and by the app again.
@@ -191,10 +191,11 @@ The code: `src-tauri/src/core/agent.rs` (the grant, the five requests and their 
   - the right identity with another team, or not validated as Developer ID;
   - Apple's own programs;
   - programs without hardened runtime, debuggable, or allowing DYLD injection.
-- **The kernel readers:** a real running program's identity and parent.
+- **The kernel readers:** a real running program's identity and parent, and whether that parent changed program after starting it (2026-11-27).
 - **On a real socket,** with Apple's `nc` standing in for the tool and `bash` for its starter:
   - answered when both are on the list;
-  - closed without a reply for the real list (bash isn't Claude Code or Codex), for a wrong tool hash, and for a program connecting by itself.
+  - closed without a reply for the real list (bash isn't Claude Code or Codex), for a wrong tool hash, for a program connecting by itself, and when the bash that started the tool has since turned itself into another bash.
+- **One app at a time:** while one copy of the app lets agents in, a second copy's Start is refused and the first keeps its socket (it holds a lock on `agent.lock` in the folder).
 
 A spike on 2026-11-09 showed that the kernel calls the check uses work inside the App Sandbox, in a stand-in signed with this app's exact entitlements. `scripts/check-network-source.mjs` keeps Unix sockets and peer checks to `agent_route.rs` and the tool's crate, and keeps the Agent Companion's code out of them. The screens were clicked through in the fixture only (`npm run dev`), which proves nothing about native panels, locks or the route.
 

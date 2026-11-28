@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use encrypted_note_app::agent_route::{
     ALLOWED_STARTERS, CATEGORY_DEVELOPER_ID, CATEGORY_PLATFORM, CS_DEBUGGED, CS_GET_TASK_ALLOW,
-    CS_RUNTIME, CS_VALID, Host, Limits, ProgramCheck, ProgramIdentity, ProgramPolicy,
-    ProgramRefusal, Request, RouteError, Starter, check_account, error_reply, handle,
-    judge_programs, parse_request, program_check,
+    CS_RUNTIME, CS_VALID, Host, Limits, ProcessLineage, ProgramCheck, ProgramIdentity,
+    ProgramPolicy, ProgramRefusal, Request, RouteError, Starter, check_account, error_reply,
+    handle, judge_lineage, judge_programs, parse_request, program_check,
 };
 use encrypted_note_app::core::agent::{
     AgentEdit, AgentError, AgentStoreSuggestion, parse_tool_hash, tool_hash_text,
@@ -886,6 +886,64 @@ fn a_starter_list_can_name_apples_own_programs_for_tests() {
     );
 }
 
+#[test]
+fn the_starter_is_the_process_that_started_the_tool_still_running_its_program() {
+    let starter = ProcessLineage {
+        unique_id: 3_421_091,
+        parent_unique_id: 3_412_364,
+        pid_version: 6_171_081,
+        parent_pid_version_at_start: 6_156_372,
+    };
+    let tool = ProcessLineage {
+        unique_id: 3_421_113,
+        parent_unique_id: 3_421_091,
+        pid_version: 6_171_130,
+        parent_pid_version_at_start: 6_171_081,
+    };
+    assert_eq!(judge_lineage(&tool, &starter), Ok(()));
+    // The starter started the tool, then exec'd another program (Claude Code, say).
+    let execd = ProcessLineage {
+        pid_version: 6_171_140,
+        ..starter
+    };
+    assert_eq!(
+        judge_lineage(&tool, &execd),
+        Err(ProgramRefusal::NotAnAllowedStarter)
+    );
+    // Another process that got the starter's number after it ended.
+    let reused = ProcessLineage {
+        unique_id: 3_421_500,
+        ..starter
+    };
+    assert_eq!(
+        judge_lineage(&tool, &reused),
+        Err(ProgramRefusal::NotAnAllowedStarter)
+    );
+    // A kernel that doesn't say who started the tool.
+    for unknown in [
+        ProcessLineage {
+            parent_unique_id: 0,
+            ..tool
+        },
+        ProcessLineage {
+            parent_pid_version_at_start: 0,
+            ..tool
+        },
+    ] {
+        assert_eq!(
+            judge_lineage(&unknown, &ProcessLineage::default()),
+            Err(ProgramRefusal::Unknown)
+        );
+    }
+}
+
+#[test]
+fn a_second_app_letting_agents_in_is_explained() {
+    let error = RouteError::InUse.api_error();
+    assert_eq!(error.code, "not_allowed");
+    assert!(error.message.contains("Another copy of encrypted-note"));
+}
+
 // ---------- the listener (macOS) ----------
 
 #[cfg(target_os = "macos")]
@@ -896,7 +954,8 @@ mod listener {
     use std::path::{Path, PathBuf};
 
     use encrypted_note_app::agent_route::{
-        self, AgentRoute, SOCKET_NAME, check_folder, expected_uid, parent_pid, program_identity,
+        self, AgentRoute, SOCKET_NAME, check_folder, expected_uid, parent_pid, process_lineage,
+        program_identity,
     };
 
     use super::*;
@@ -1154,6 +1213,63 @@ mod listener {
     }
 
     #[test]
+    fn a_second_app_cannot_take_the_socket_over() {
+        let (_temp, dir) = folder();
+        let (host, grant, agent_id, _arrived) = unlocked();
+        let (other_host, other_grant, _other_id, _other_arrived) = unlocked();
+        let first = AgentRoute::default();
+        first
+            .start(
+                host.clone(),
+                grant,
+                own_uid(),
+                ProgramCheck::Off,
+                &dir,
+                fast(),
+            )
+            .unwrap();
+        // Another copy of the app (a test build, say) in the same folder: refused, and the
+        // first one's socket is untouched.
+        let second = AgentRoute::default();
+        assert_eq!(
+            second.start(
+                other_host.clone(),
+                other_grant,
+                own_uid(),
+                ProgramCheck::Off,
+                &dir,
+                fast()
+            ),
+            Err(RouteError::InUse)
+        );
+        assert!(!second.is_active());
+        let answer = ask(&dir, r#"{"v":1,"op":"list"}"#);
+        assert_eq!(reply(&answer)["keys"][0]["id"], json!(agent_id));
+        // Once the first stops, the folder is free.
+        first.stop();
+        second
+            .start(
+                other_host,
+                other_grant,
+                own_uid(),
+                ProgramCheck::Off,
+                &dir,
+                fast(),
+            )
+            .unwrap();
+        second.stop();
+        // The lock file can't be a link to somewhere else.
+        let lock = dir.join(agent_route::LOCK_NAME);
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(dir.join("fake-elsewhere"), &lock).unwrap();
+        assert_eq!(
+            first.start(host, grant, own_uid(), ProgramCheck::Off, &dir, fast()),
+            Err(RouteError::NotSetUp)
+        );
+        assert!(std::fs::symlink_metadata(dir.join("fake-elsewhere")).is_err());
+    }
+
+    #[test]
     fn a_route_in_an_unprepared_folder_does_not_start() {
         let (_temp, dir) = folder();
         let (host, grant, _agent_id, _arrived) = unlocked();
@@ -1348,6 +1464,67 @@ mod listener {
         assert_eq!(parent_pid(pid), None);
     }
 
+    /// What `ps` says `pid` runs: its arguments, which change on exec.
+    fn command_of(pid: i32) -> String {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn the_kernel_says_which_process_started_a_program_and_whether_it_changed_since() {
+        // A program this test started: the test is its starter, still running the same program.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let started = process_lineage(pid);
+        let own = process_lineage(i32::try_from(std::process::id()).unwrap());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(judge_lineage(&started.unwrap(), &own.unwrap()), Ok(()));
+        assert_eq!(process_lineage(pid), None);
+
+        // bash starts a program, then turns itself into another bash with exec: the same
+        // process and the same signed program, so only the lineage gives it away.
+        let mut bash = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg("/bin/sleep 20 & echo $!; exec /bin/bash -c 'sleep 30; true'")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let bash_pid = i32::try_from(bash.id()).unwrap();
+        let mut line = String::new();
+        BufReader::new(bash.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let sleeper: i32 = line.trim().parse().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !command_of(bash_pid).contains("sleep 30") && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (tool, starter) = (process_lineage(sleeper), process_lineage(bash_pid));
+        let identity = program_identity(bash_pid);
+        bash.kill().unwrap();
+        bash.wait().unwrap();
+        let _ = std::process::Command::new("/bin/kill")
+            .arg(sleeper.to_string())
+            .status();
+        let (tool, starter) = (tool.unwrap(), starter.unwrap());
+        assert_eq!(
+            identity.unwrap().identity.as_deref(),
+            Some("com.apple.bash")
+        );
+        assert_eq!(tool.parent_unique_id, starter.unique_id);
+        assert_eq!(
+            judge_lineage(&tool, &starter),
+            Err(ProgramRefusal::NotAnAllowedStarter)
+        );
+    }
+
     #[test]
     fn the_approved_tool_started_by_an_allowed_program_is_answered() {
         let (_temp, dir) = folder();
@@ -1396,6 +1573,53 @@ mod listener {
             let answer = ask_through_bash(&dir, r#"{"v":1,"op":"list"}"#);
             route.stop();
             assert_eq!(answer, "", "{policy:?}");
+        }
+    }
+
+    /// bash starts the stand-in tool a second later, and meanwhile either waits for it or turns
+    /// itself into another bash with exec (as a program could turn itself into Claude Code).
+    fn ask_through_bash_then(dir: &Path, line: &str, exec: bool) -> String {
+        let then = if exec {
+            "exec /bin/bash -c 'sleep 3; true'"
+        } else {
+            "wait"
+        };
+        let out = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(format!(
+                r#"{{ sleep 1; exec /usr/bin/nc -U "$2" <<< "$1"; }} & {then}"#
+            ))
+            .arg("bash")
+            .arg(line)
+            .arg(dir.join(SOCKET_NAME))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_tool_whose_starter_changed_program_is_closed_without_a_reply() {
+        for exec in [false, true] {
+            let (_temp, dir) = folder();
+            let (host, grant, agent_id, _arrived) = unlocked();
+            let route = AgentRoute::default();
+            route
+                .start(
+                    host,
+                    grant,
+                    own_uid(),
+                    ProgramCheck::Required(bash_starts_the_tool(stand_in_tool_hash())),
+                    &dir,
+                    fast(),
+                )
+                .unwrap();
+            let answer = ask_through_bash_then(&dir, r#"{"v":1,"op":"list"}"#, exec);
+            route.stop();
+            if exec {
+                assert_eq!(answer, "");
+            } else {
+                assert_eq!(reply(&answer)["keys"][0]["id"], json!(agent_id));
+            }
         }
     }
 
